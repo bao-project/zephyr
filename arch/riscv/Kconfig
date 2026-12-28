@@ -496,6 +496,67 @@ config NULL_POINTER_EXCEPTION_REGION_SIZE
 
 endif # NULL_POINTER_EXCEPTION_DETECTION_PMP
 
+config RISCV_SPMP
+	bool "RISC-V SPMP Support"
+	depends on RISCV_S_MODE
+	select THREAD_STACK_INFO
+	select CPU_HAS_MPU
+	select ARCH_HAS_STACK_PROTECTION
+	select MPU
+	select SRAM_REGION_PERMISSIONS
+	help
+	  S-mode counterpart of PMP. M-mode firmware or a hypervisor
+	  delegates SPMP entries to S-mode for the kernel to use.
+
+	  Once SPMP entries are implemented, S-mode accesses that match no
+	  entry are denied. The kernel only adds a rule for its read-only
+	  region, so the platform must enter the kernel with an S-mode rule
+	  covering the rest of its memory in an entry at or above SPMP_SLOTS.
+
+if RISCV_SPMP
+
+config SPMP_SLOTS
+	int "Number of SPMP slots"
+	default 64
+	help
+	  Number of SPMP entries, starting at entry 0, the kernel may use.
+
+config SPMP_NO_TOR
+	bool
+	help
+	  Set this if TOR (Top Of Range) mode is not supported.
+
+config SPMP_NO_NA4
+	bool
+	help
+	  Set this if NA4 (Naturally Aligned 4-byte) mode is not supported.
+
+config SPMP_NO_NAPOT
+	bool
+	help
+	  Set this if NAPOT (Naturally Aligned Power Of Two) is not supported.
+
+config SPMP_POWER_OF_TWO_ALIGNMENT
+	bool "Enforce power-of-two alignment on SPMP memory areas" if !SPMP_NO_TOR
+	default y if TEST_USERSPACE
+	default y if (SPMP_SLOTS = 8)
+	default y if SPMP_NO_TOR
+	select MPU_REQUIRES_POWER_OF_TWO_ALIGNMENT
+	select GEN_PRIV_STACKS
+	help
+	  Reduce SPMP slot usage at the cost of memory consumption. Useful
+	  with userspace and many memory domains or few SPMP slots.
+
+config SPMP_GRANULARITY
+	int "The granularity of SPMP address matching"
+	default 8 if (SPMP_NO_TOR && SPMP_NO_NA4)
+	default 4
+	help
+	  Granularity must be a power of 2 >= 4. If neither TOR nor NA4
+	  is supported the minimum is 8.
+
+endif # RISCV_SPMP
+
 config RISCV_IMPRECISE_FPU_STATE_TRACKING
 	bool "Imprecise implementation of FPU state tracking"
 	depends on FPU
