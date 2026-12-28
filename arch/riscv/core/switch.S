@@ -97,6 +97,17 @@ SECTION_FUNC(TEXT, z_riscv_switch)
 	call z_riscv_pmp_kernelmode_enable
 	mv a0, s0
 #elif defined(CONFIG_USERSPACE)
+#if defined(CONFIG_RISCV_SPMP)
+	/*
+	 * Unlike PMP in M-mode, SPMP rules also apply to the kernel, so
+	 * the SPMP has to be reconfigured on every switch: the entries of
+	 * an outgoing user thread must be disabled even when the incoming
+	 * thread is a kernel one.
+	 */
+	mv s0, a0
+	call z_riscv_spmp_usermode_enable
+	mv a0, s0
+#else
 	/*
 	 * When kernel mode dynamic configuration is not enabled, we need to
 	 * configure the PMP only at context switch time as the PMP is not
@@ -110,6 +121,7 @@ SECTION_FUNC(TEXT, z_riscv_switch)
 	call z_riscv_pmp_usermode_enable
 	mv a0, s0
 not_user_task:
+#endif
 #endif
 
 #if CONFIG_INSTRUMENT_THREAD_SWITCHING

@@ -501,17 +501,25 @@ config RISCV_SPMP
 	depends on RISCV_S_MODE
 	select THREAD_STACK_INFO
 	select CPU_HAS_MPU
+	select ARCH_HAS_USERSPACE
 	select ARCH_HAS_STACK_PROTECTION
 	select MPU
 	select SRAM_REGION_PERMISSIONS
+	select ARCH_MEM_DOMAIN_SYNCHRONOUS_API if USERSPACE
+	select ARCH_MEM_DOMAIN_DATA if USERSPACE
+	select THREAD_LOCAL_STORAGE if USERSPACE
+	select ARCH_MEM_DOMAIN_SUPPORTS_ISOLATED_STACKS
+	select MEM_DOMAIN_ISOLATED_STACKS if USERSPACE
 	help
 	  S-mode counterpart of PMP. M-mode firmware or a hypervisor
-	  delegates SPMP entries to S-mode for the kernel to use.
+	  delegates SPMP entries to S-mode, and the kernel uses them for
+	  userspace isolation and memory domains.
 
 	  Once SPMP entries are implemented, S-mode accesses that match no
-	  entry are denied. The kernel only adds a rule for its read-only
-	  region, so the platform must enter the kernel with an S-mode rule
-	  covering the rest of its memory in an entry at or above SPMP_SLOTS.
+	  entry are denied. The kernel only adds rules for its read-only
+	  region and for user threads, so the platform must enter the
+	  kernel with an S-mode rule covering the rest of its memory in an
+	  entry at or above SPMP_SLOTS.
 
 if RISCV_SPMP
 

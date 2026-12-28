@@ -210,6 +210,16 @@ SECTION_FUNC(exception.entry, _isr_wrapper)
 	lr gp, ___cpu_t_current_OFFSET(s0)
 #endif /* CONFIG_RISCV_GP / CONFIG_RISCV_CURRENT_VIA_GP */
 
+#ifdef CONFIG_RISCV_SPMP
+	/*
+	 * S-mode can only access memory covered by U-mode SPMP rules with
+	 * SUM set. Keep it set while in the kernel on behalf of a user
+	 * thread, which has its TLS area and system call buffers there.
+	 */
+	li t0, SSTATUS_SUM
+	csrs sstatus, t0
+#endif
+
 	/* Clear our per-thread usermode flag */
 	lui t0, %tprel_hi(is_user_mode)
 	add t0, t0, tp, %tprel_add(is_user_mode)
@@ -867,11 +877,22 @@ fp_trap_exit:
 	call z_riscv_custom_stack_guard_disable
 #endif /* CONFIG_CUSTOM_STACK_GUARD */
 
+#ifdef CONFIG_RISCV_SPMP
+	/* The flag below lives in user memory */
+	li t0, SSTATUS_SUM
+	csrs sstatus, t0
+#endif
+
 	/* Set our per-thread usermode flag */
 	li t1, 1
 	lui t0, %tprel_hi(is_user_mode)
 	add t0, t0, tp, %tprel_add(is_user_mode)
 	sb t1, %tprel_lo(is_user_mode)(t0)
+
+#ifdef CONFIG_RISCV_SPMP
+	li t0, SSTATUS_SUM
+	csrc sstatus, t0
+#endif
 
 	/* preserve stack pointer for next exception entry */
 	add t0, sp, __struct_arch_esf_SIZEOF

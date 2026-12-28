@@ -216,6 +216,16 @@ static inline void spmp_sync(void)
 		thread->arch.s_mode_spmpswitch_reg, \
 		ARRAY_SIZE(thread->arch.s_mode_spmpaddr_regs)
 
+/**
+ * @brief Abstract the last 4 arguments to set_spmp_entry() and
+ *        write_spmp_entries for u-mode.
+ */
+#define SPMP_U_MODE(thread)                  \
+	thread->arch.u_mode_pmpaddr_regs,        \
+		thread->arch.u_mode_pmpcfg_regs,     \
+		thread->arch.u_mode_spmpswitch_regs, \
+		ARRAY_SIZE(thread->arch.u_mode_pmpaddr_regs)
+
 /*
 * This is used to seed thread SPMP copies with global s-mode cfg entries
 * sharing the same cfg register. 
@@ -359,3 +369,254 @@ void z_riscv_spmp_stackguard_enable(struct k_thread *thread) {
 }
 
 #endif /* CONFIG_SPMP_STACK_GUARD */
+
+#ifdef CONFIG_USERSPACE
+
+/**
+ * @brief Initialize the usermode portion of the SPMP configuration.
+ *
+ * This is called once during new thread creation.
+ */
+void z_riscv_spmp_usermode_init(struct k_thread *thread) {
+	/* Only indicate that the u-mode SPMP is not prepared yet */
+	thread->arch.u_mode_pmp_end_index = 0;
+}
+
+/**
+ * @brief Prepare the u-mode SPMP content for given thread.
+ *
+ * This is called once before making the transition to usermode.
+ */
+void z_riscv_spmp_usermode_prepare(struct k_thread *thread) {
+	unsigned int index = z_riscv_spmp_thread_init(SPMP_U_MODE(thread));
+	bool ok;
+
+	LOG_DBG("spmp_usermode_prepare for thread %p", thread);
+
+	/* Map the usermode stack */
+	ok = set_spmp_entry(&index, SPMP_U | SPMP_R | SPMP_W,
+				thread->stack_info.start, thread->stack_info.size,
+				SPMP_U_MODE(thread));
+	__ASSERT(ok, "no SPMP slot left for the stack of thread %p", thread);
+
+	thread->arch.u_mode_pmp_domain_offset = index;
+	thread->arch.u_mode_pmp_end_index = index;
+	thread->arch.u_mode_pmp_update_nr = 0;
+}
+
+/**
+ * @brief Convert partition information into SPMP entries
+ */
+static void resync_spmp_domain(struct k_thread *thread,
+							struct k_mem_domain *domain) {
+	unsigned int index = thread->arch.u_mode_pmp_domain_offset;
+	int p_idx, remaining_partitions;
+	bool ok;
+
+	k_spinlock_key_t key = k_spin_lock(&z_mem_domain_lock);
+
+	remaining_partitions = domain->num_partitions;
+	for (p_idx = 0; remaining_partitions > 0; p_idx++) {
+		struct k_mem_partition *part = &domain->partitions[p_idx];
+
+		if (part->size == 0) {
+			/* skip empty partition */
+			continue;
+		}
+
+		remaining_partitions--;
+
+		if (part->size < 4) {
+			/* * 4 bytes is the minimum we can map */
+			LOG_ERR("non-empty partition too small");
+			__ASSERT(false, "");
+			continue;
+		}
+
+		ok = set_spmp_entry(&index, SPMP_U | part->attr.pmp_attr,
+						part->start, part->size, SPMP_U_MODE(thread));
+		__ASSERT(ok,
+				"no SPMP slot left for %d remaining partitions in domain %p",
+				remaining_partitions + 1, domain);
+	}
+
+	thread->arch.u_mode_pmp_end_index = index;
+	thread->arch.u_mode_pmp_update_nr = domain->arch.pmp_update_nr;
+
+	k_spin_unlock(&z_mem_domain_lock, key);
+}
+
+/*
+ * Enable bits of the per-thread entries currently set in spmpen on each
+ * CPU. Entries the kernel does not manage keep their enable bits.
+ */
+static unsigned long active_spmp_switch[CONFIG_MP_MAX_NUM_CPUS][2];
+
+/**
+ * @brief Write SPMP usermode content to actual SPMP registers
+ *
+ * This is called on every context switch, also for kernel threads, whose
+ * only effect is to disable the entries of the outgoing user thread.
+ */
+void z_riscv_spmp_usermode_enable(struct k_thread *thread) {
+	struct k_mem_domain *domain = thread->mem_domain_info.mem_domain;
+	unsigned long *active = active_spmp_switch[arch_curr_cpu()->id];
+	unsigned long spmp_switch[2] = {0, 0};
+
+	LOG_DBG("spmp_usermode_enable for thread %p with domain %p", thread, domain);
+
+	/* z_riscv_spmp_usermode_prepare() may not have been called yet */
+	if (thread->arch.u_mode_pmp_end_index != 0) {
+		unsigned long no_switch[2] = {0, 0};
+
+		/*
+		 * We may be running on the user stack of this thread, which
+		 * S-mode can only access with SUM set once its entry is enabled.
+		 */
+		csr_set(sstatus, SSTATUS_SUM);
+
+		if (thread->arch.u_mode_pmp_update_nr != domain->arch.pmp_update_nr) {
+			/*
+			 * Resynchronize our SPMP entries with
+			 * the latest domain partition information.
+			 */
+			resync_spmp_domain(thread, domain);
+		}
+
+		/* Write our u-mode SPMP entries, to be enabled below */
+		write_spmp_entries(global_spmp_end_index, thread->arch.u_mode_pmp_end_index,
+						true /* must clear to the end */,
+						thread->arch.u_mode_pmpaddr_regs,
+						thread->arch.u_mode_pmpcfg_regs,
+						no_switch,
+						ARRAY_SIZE(thread->arch.u_mode_pmpaddr_regs));
+
+		spmp_switch[0] = thread->arch.u_mode_spmpswitch_regs[0];
+		spmp_switch[1] = thread->arch.u_mode_spmpswitch_regs[1];
+	}
+
+	csr_write(CSR_SPMPEN, (csr_read(CSR_SPMPEN) & ~active[0]) | spmp_switch[0]);
+	active[0] = spmp_switch[0];
+#ifndef CONFIG_64BIT
+	csr_write(CSR_SPMPENH, (csr_read(CSR_SPMPENH) & ~active[1]) | spmp_switch[1]);
+	active[1] = spmp_switch[1];
+#endif
+
+	spmp_sync();
+}
+
+int arch_mem_domain_max_partitions_get(void) {
+	int available_spmp_slots = CONFIG_SPMP_SLOTS;
+
+	/* remove those slots dedicated to global entries */
+	available_spmp_slots -= global_spmp_end_index;
+
+	/*
+	* User thread stack mapping:
+	* 1 slot if CONFIG_MPU_REQUIRES_POWER_OF_TWO_ALIGNMENT=y,
+	* most likely 2 slots otherwise.
+	*/
+	available_spmp_slots -=
+		IS_ENABLED(CONFIG_MPU_REQUIRES_POWER_OF_TWO_ALIGNMENT) ? 1 : 2;
+
+	/*
+	* Each partition may require either 1 or 2 SPMP slots depending
+	* on a couple factors that are not known in advance. Even when
+	* arch_mem_domain_partition_add() is called, we can't tell if a
+	* given partition will fit in the remaining SPMP slots of an
+	* affected thread if it hasn't executed in usermode yet.
+	*
+	* Give the most optimistic answer here (which should be pretty
+	* accurate if CONFIG_MPU_REQUIRES_POWER_OF_TWO_ALIGNMENT=y) and be
+	* prepared to deny availability in resync_spmp_domain() if this
+	* estimate was too high.
+	*/
+	return available_spmp_slots;
+}
+
+int arch_mem_domain_init(struct k_mem_domain *domain) {
+	domain->arch.pmp_update_nr = 0;
+	return 0;
+}
+
+int arch_mem_domain_partition_add(struct k_mem_domain *domain,
+								uint32_t partition_id) {
+	/* Force resynchronization for every thread using this domain */
+	domain->arch.pmp_update_nr += 1;
+	return 0;
+}
+
+int arch_mem_domain_partition_remove(struct k_mem_domain *domain,
+									uint32_t partition_id) {
+	/* Force resynchronization for every thread usinginit this domain */
+	domain->arch.pmp_update_nr += 1;
+	return 0;
+}
+
+int arch_mem_domain_thread_add(struct k_thread *thread) {
+	/* Force resynchronization for this thread */
+	thread->arch.u_mode_pmp_update_nr = 0;
+	return 0;
+}
+
+int arch_mem_domain_thread_remove(struct k_thread *thread) {
+	return 0;
+}
+
+#define IS_WITHIN(inner_start, inner_size, outer_start, outer_size)    \
+	((inner_start) >= (outer_start) && (inner_size) <= (outer_size) && \
+	((inner_start) - (outer_start)) <= ((outer_size) - (inner_size)))
+
+int arch_buffer_validate(const void *addr, size_t size, int write) {
+	uintptr_t start = (uintptr_t)addr;
+	int ret = -1;
+
+	/* Check if this is on the stack */
+	if (IS_WITHIN(start, size,
+				_current->stack_info.start, _current->stack_info.size)) {
+		return 0;
+	}
+
+	/* Check if this is within the global read-only area */
+	if (!write) {
+		uintptr_t ro_start = (uintptr_t)__rom_region_start;
+		size_t ro_size = (size_t)__rom_region_size;
+
+		if (IS_WITHIN(start, size, ro_start, ro_size)) {
+			return 0;
+		}
+	}
+
+	/* Look for a matching partition in our memory domain */
+	struct k_mem_domain *domain = _current->mem_domain_info.mem_domain;
+	int p_idx, remaining_partitions;
+	k_spinlock_key_t key = k_spin_lock(&z_mem_domain_lock);
+
+	remaining_partitions = domain->num_partitions;
+	for (p_idx = 0; remaining_partitions > 0; p_idx++) {
+		struct k_mem_partition *part = &domain->partitions[p_idx];
+
+		if (part->size == 0) {
+			/* unused partition */
+			continue;
+		}
+
+		remaining_partitions--;
+
+		if (!IS_WITHIN(start, size, part->start, part->size)) {
+			/* unmatched partition */
+			continue;
+		}
+
+		/* partition matched: determine access result */
+		if ((part->attr.pmp_attr & (write ? SPMP_W : SPMP_R)) != 0) {
+			ret = 0;
+		}
+		break;
+	}
+
+	k_spin_unlock(&z_mem_domain_lock, key);
+	return ret;
+}
+
+#endif /* CONFIG_USERSPACE */

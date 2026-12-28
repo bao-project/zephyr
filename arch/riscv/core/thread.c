@@ -9,6 +9,9 @@
 #include <kernel_internal.h>
 #include <zephyr/arch/riscv/csr.h>
 #include <pmp.h>
+#ifdef CONFIG_RISCV_SPMP
+#include <spmp.h>
+#endif
 
 #ifdef CONFIG_USERSPACE
 /*
@@ -74,7 +77,11 @@ void arch_new_thread(struct k_thread *thread, k_thread_stack_t *stack,
 
 #if defined(CONFIG_USERSPACE)
 	/* Clear user thread context */
+#if defined(CONFIG_RISCV_PMP)
 	z_riscv_pmp_usermode_init(thread);
+#elif defined(CONFIG_RISCV_SPMP)
+	z_riscv_spmp_usermode_init(thread);
+#endif
 	thread->arch.priv_stack_start = 0;
 #endif /* CONFIG_USERSPACE */
 
@@ -191,11 +198,25 @@ FUNC_NORETURN void arch_user_mode_enter(k_thread_entry_t user_entry,
 #endif
 
 	/* Set up Physical Memory Protection */
+#if defined(CONFIG_RISCV_PMP)
 	z_riscv_pmp_usermode_prepare(_current);
 	z_riscv_pmp_usermode_enable(_current);
+#elif defined(CONFIG_RISCV_SPMP)
+	z_riscv_spmp_usermode_prepare(_current);
+	z_riscv_spmp_usermode_enable(_current);
+#endif
 
 	/* preserve stack pointer for next exception entry */
 	arch_curr_cpu()->arch.user_exc_sp = top_of_priv_stack;
+
+#if defined(CONFIG_RISCV_SPMP)
+	/*
+	 * The user stack is now covered by a U-mode SPMP rule, and the
+	 * rest of this function still accesses it. This requires SUM,
+	 * which U-mode ignores.
+	 */
+	csr_set(sstatus, SSTATUS_SUM);
+#endif
 
 	is_user_mode = true;
 
